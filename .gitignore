@@ -1,0 +1,15 @@
+node_modules/
+dist/
+dist-server/
+.env
+.env.local
+.env.*.local
+*.log
+.DS_Store
+.vite/
+
+# Python sidecar
+__pycache__/
+.venv/
+sidecar/.seen_tweets.json
+sidecar/scweet_state.db
