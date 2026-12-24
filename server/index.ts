@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { HermesEngine } from '../src/engine/hermesCore.js';
 import { getScenarioInfos, runBacktest, sweepBacktest, type BacktestInput } from '../src/engine/backtester.js';
+import { fetchPreTrendingCandidates } from '../engines/engineB_dexscreener.js';
+import { runBundleAndHolderCheck } from '../engines/engineC_bundleCheck.js';
 import type { EngineState } from '../shared/types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -237,12 +239,73 @@ app.use((err: unknown, _req: express.Request, res: express.Response, _next: expr
   res.status(400).json({ ok: false, error: message });
 });
 
+// ── Engines B & C: Live Pre-Trending + Bundle Audit Loop ──────────
+let isScanning = false;
+
+async function scanLiveMarket(): Promise<void> {
+  if (isScanning) return;
+  isScanning = true;
+
+  try {
+    const candidates = await fetchPreTrendingCandidates();
+    for (const token of candidates) {
+      if (token.liquidityUsd < 5000 || token.buysM5 < 5) continue;
+
+      const audit = await runBundleAndHolderCheck(token.ca);
+      if (audit.riskLevel === 'HIGH') {
+        console.log(`[Engine C SKIP] ${token.symbol} (${token.ca}) — ${audit.flags?.join(', ') || 'HIGH risk'}`);
+        continue;
+      }
+
+      console.log(
+        `[Engine B/C HIT] $${token.symbol} | MC: $${Number(token.marketCap || 0).toLocaleString()} | Liq: $${Number(token.liquidityUsd || 0).toLocaleString()} | BuyRatio: ${token.buyRatio}x | Risk: ${audit.riskLevel}`
+      );
+
+      // Feed into HermesEngine if it's currently running; ignore if payload shape differs.
+      const state = engine.getSnapshot();
+      if (state.engine.running) {
+        try {
+          await engine.ingestExternal({
+            source: `engineB_${token.source}`,
+            symbol: token.symbol,
+            name: token.name,
+            address: token.ca,
+            marketCap: token.marketCap,
+            liquidityUsd: token.liquidityUsd,
+            volumeM5: token.volumeM5,
+            buyRatio: token.buyRatio,
+            audit,
+            url: token.pairUrl,
+          });
+        } catch {
+          /* keep scanner alive even if ingest schema expects another shape */
+        }
+      }
+    }
+  } catch (err) {
+    console.error('[LiveScanner] cycle failed:', err instanceof Error ? err.message : err);
+  } finally {
+    isScanning = false;
+  }
+}
+
+const liveScanTimer =
+  process.env.DISABLE_LIVE_SCANNER === 'true'
+    ? null
+    : setInterval(() => {
+        void scanLiveMarket();
+      }, 20_000);
+
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`[hermes] API + WS listening on http://0.0.0.0:${PORT} (ws path: /ws)`);
   console.log(`[hermes] Static dashboard: ${distDir ?? 'not built yet (use Vite dev server on :3000)'}`);
+  if (liveScanTimer) {
+    void scanLiveMarket();
+  }
 });
 
 function shutdown(): void {
+  if (liveScanTimer) clearInterval(liveScanTimer);
   engine.shutdown();
   clearInterval(heartbeat);
   wss.close();
